@@ -6,8 +6,8 @@
 #
 #   nix build -f tests/test-tools.nix -o /tmp/sb-tools     (once)
 #   nix build -o /tmp/sb-result                            (SonoBus itself)
-#   PATH=/tmp/sb-tools/bin:$PATH tests/private.sh tests/control-socket-test.sh \
-#       /tmp/sb-result/bin/sonobus /tmp/sb-result/bin/sonobus-aooserver
+#   PATH=$(readlink -f /tmp/sb-tools)/bin:$PATH tests/private.sh tests/control-socket-test.sh \
+#       $(readlink -f /tmp/sb-result)/bin/sonobus $(readlink -f /tmp/sb-result)/bin/sonobus-aooserver
 #
 # (Paths in /tmp are not seen inside tests/private.sh unless given in
 # SB_TEST_BIND; /nix/store paths always are.)
