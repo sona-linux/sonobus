@@ -4619,6 +4619,14 @@ void SonobusAudioProcessor::adjustRemoteSendMatrix(int index, bool removed)
     }
 }
 
+void SonobusAudioProcessor::commitAllPeerCaches()
+{
+    const ScopedReadLock sl (mCoreLock);
+    for (int index = 0; index < mRemotePeers.size(); ++index) {
+        commitCacheForPeer(mRemotePeers.getUnchecked(index));
+    }
+}
+
 bool SonobusAudioProcessor::removeAllRemotePeers()
 {
     const ScopedReadLock sl (mCoreLock);
@@ -4912,6 +4920,22 @@ void SonobusAudioProcessor::setRemotePeerChannelPan(int index, int changroup, in
             remote->modifiedChanGroups = true;
             remote->modifiedMultiChanGroups = true;
         }
+    }
+}
+
+void SonobusAudioProcessor::setRemotePeerChannelGroupPans(int index, int changroup, float monoPan, float stereoLeft, float stereoRight)
+{
+    const ScopedReadLock sl (mCoreLock);
+    if (index < mRemotePeers.size() && changroup >= 0 && changroup < MAX_CHANGROUPS) {
+        RemotePeer * remote = mRemotePeers.getUnchecked(index);
+        auto & params = remote->chanGroups[changroup].params;
+        for (int ch = 0; ch < MAX_CHANNELS; ++ch) {
+            params.pan[ch] = monoPan;
+        }
+        params.panStereo[0] = stereoLeft;
+        params.panStereo[1] = stereoRight;
+        remote->modifiedChanGroups = true;
+        remote->modifiedMultiChanGroups = true;
     }
 }
 

@@ -119,6 +119,82 @@ bool readGain(const var & req, float & gain, float maxGain, String & error)
     return true;
 }
 
+// lower case letters and digits only: "PCM 16 bit" -> "pcm16bit"
+String squash(const String & text)
+{
+    String out;
+    for (auto c : text.toLowerCase())
+        if (CharacterFunctions::isLetterOrDigit(c)) out << String::charToString(c);
+    return out;
+}
+
+const char * sendChannelsName(int value)
+{
+    switch (value) {
+        case 1: return "mono";
+        case 2: return "stereo";
+        default: return "match";
+    }
+}
+
+bool parseSendChannels(const var & v, int & value)
+{
+    if (v.isInt() || v.isInt64() || v.isDouble()) {
+        value = (int) v;
+        return value >= 0 && value <= 2;
+    }
+    auto n = squash(v.toString());
+    if (n == "match" || n == "matchinputs" || n == "auto") { value = 0; return true; }
+    if (n == "mono") { value = 1; return true; }
+    if (n == "stereo") { value = 2; return true; }
+    return false;
+}
+
+const char * recordFormatName(SonobusAudioProcessor::RecordFileFormat fmt)
+{
+    switch (fmt) {
+        case SonobusAudioProcessor::FileFormatWAV: return "wav";
+        case SonobusAudioProcessor::FileFormatOGG: return "ogg";
+        default: return "flac";
+    }
+}
+
+// what to record: "mix", "self", "mix-minus-self", "individual", as a list or
+// a string with commas; returns false (with an error) for anything else
+bool parseRecordWhat(const var & what, uint32 & options, String & error)
+{
+    StringArray names;
+    if (what.isArray()) {
+        for (auto & w : *what.getArray()) names.add(w.toString());
+    } else if (what.toString().isNotEmpty()) {
+        names.addTokens(what.toString(), ", ", "");
+    }
+    options = 0;
+    for (auto w : names) {
+        w = w.trim().toLowerCase();
+        if (w.isEmpty()) continue;
+        if (w == "mix") options |= SonobusAudioProcessor::RecordMix;
+        else if (w == "self") options |= SonobusAudioProcessor::RecordSelf;
+        else if (w == "mix-minus-self") options |= SonobusAudioProcessor::RecordMixMinusSelf;
+        else if (w == "individual") options |= SonobusAudioProcessor::RecordIndividualUsers;
+        else {
+            error = "Unknown recording choice: " + w + " (mix, self, mix-minus-self, individual)";
+            return false;
+        }
+    }
+    return true;
+}
+
+var recordWhatList(uint32 options)
+{
+    Array<var> list;
+    if (options & SonobusAudioProcessor::RecordMix) list.add("mix");
+    if (options & SonobusAudioProcessor::RecordMixMinusSelf) list.add("mix-minus-self");
+    if (options & SonobusAudioProcessor::RecordSelf) list.add("self");
+    if (options & SonobusAudioProcessor::RecordIndividualUsers) list.add("individual");
+    return list;
+}
+
 var chatToVar(const SBChatEvent & e)
 {
     auto v = makeObject();
@@ -624,6 +700,24 @@ void ControlServer::peerBlockedInfoChanged(SonobusAudioProcessor *, const String
     sendEvent("peer_blocked", f);
 }
 
+void ControlServer::aooClientPublicGroupModified(SonobusAudioProcessor *, const String & group, int count, const String &)
+{
+    DynamicObject::Ptr f = new DynamicObject();
+    f->setProperty("group", group);
+    f->setProperty("count", count);
+    f->setProperty("removed", false);
+    sendEvent("public_group", f);
+}
+
+void ControlServer::aooClientPublicGroupDeleted(SonobusAudioProcessor *, const String & group, const String &)
+{
+    DynamicObject::Ptr f = new DynamicObject();
+    f->setProperty("group", group);
+    f->setProperty("count", 0);
+    f->setProperty("removed", true);
+    sendEvent("public_group", f);
+}
+
 void ControlServer::addChatToHistory(const SBChatEvent & event)
 {
     const ScopedLock sl(chatLock);
@@ -706,6 +800,12 @@ var ControlServer::dispatch(int clientId, const var & req)
     if (cmd == "watch_levels")       return cmdWatchLevels(clientId, req);
     if (cmd == "levels")             { auto r = levelsSnapshot(); put(r, "ok", true); return r; }
     if (cmd == "quit")               return cmdQuit();
+    if (cmd == "formats")            return cmdFormats();
+    if (cmd == "set_send")           return cmdSetSend(req);
+    if (cmd == "reset_buffer")       return cmdResetBuffer(req);
+    if (cmd == "set_recording")      return cmdSetRecording(req);
+    if (cmd == "set_options")        return cmdSetOptions(req);
+    if (cmd == "public_groups")      return cmdPublicGroups(req);
 
     if (cmd.isEmpty())
         return errorReply("No \"cmd\" given. Send {\"cmd\": \"help\"} for the list.");
@@ -755,6 +855,10 @@ void ControlServer::onConnectResult(bool success, const String & errmesg)
     if (hooks.connectWithInfo) return; // the SonoBus window handles joining
 
     if (success) {
+        if (pendingWatchPublic) {
+            pendingWatchPublic = false;
+            processor.setWatchPublicGroups(true);
+        }
         if (pendingJoin) {
             pendingJoin = false;
             renameAttempts = 0;
@@ -786,6 +890,7 @@ void ControlServer::onConnectResult(bool success, const String & errmesg)
     }
 
     pendingJoin = false;
+    pendingWatchPublic = false;
 }
 
 void ControlServer::beginConnect()
@@ -800,6 +905,7 @@ void ControlServer::beginConnect()
         auto & info = self->pendingConnection;
         if (! self->processor.connectToServer(info.serverHost, info.serverPort, info.userName, info.userPassword)) {
             self->pendingJoin = false;
+            self->pendingWatchPublic = false;
             DynamicObject::Ptr f = new DynamicObject();
             f->setProperty("ok", false);
             f->setProperty("error", "Could not start connecting to " + info.serverHost + ":" + String(info.serverPort));
@@ -818,7 +924,8 @@ var ControlServer::cmdHelp()
     StringArray cmds { "help", "status", "connect", "disconnect", "leave", "peers", "set_peer",
         "set_mic", "set_monitor", "set_output", "set_default_buffer", "set_metronome",
         "chat", "chat_history", "record_start", "record_stop", "save_setup", "load_setup",
-        "save_state", "audio", "set_audio", "levels", "watch_levels", "quit" };
+        "save_state", "audio", "set_audio", "levels", "watch_levels", "quit",
+        "formats", "set_send", "reset_buffer", "set_recording", "set_options", "public_groups" };
     Array<var> list;
     for (auto & c : cmds) list.add(c);
     put(r, "commands", list);
@@ -856,6 +963,11 @@ var ControlServer::cmdStatus()
     put(r, "default_buffer_mode", bufferModeName((SonobusAudioProcessor::AutoNetBufferMode) (int) getParam(SonobusAudioProcessor::paramDefaultAutoNetbuf)));
     put(r, "metronome_on", getParam(SonobusAudioProcessor::paramMetEnabled) > 0.5f);
     put(r, "metronome_tempo", tidy(getParam(SonobusAudioProcessor::paramMetTempo)));
+    put(r, "metronome_level", tidy(getParam(SonobusAudioProcessor::paramMetGain)));
+    put(r, "metronome_sent", getParam(SonobusAudioProcessor::paramSendMetAudio) > 0.5f);
+    putSendInfo(r);
+    putRecordingInfo(r);
+    putOptions(r);
 
     bool rec = processor.isRecordingToFile();
     put(r, "recording", rec);
@@ -986,8 +1098,32 @@ var ControlServer::peerInfo(int i)
 
     put(p, "level_db", tidy(meterDb(processor.getRemotePeerRecvMeterSource(i)), -100.0));
 
-    put(p, "packets_received", (int64) processor.getRemotePeerPacketsReceived(i));
-    put(p, "packets_dropped", (int64) processor.getRemotePeerPacketsDropped(i));
+    auto received = (int64) processor.getRemotePeerPacketsReceived(i);
+    auto dropped = (int64) processor.getRemotePeerPacketsDropped(i);
+    put(p, "packets_received", received);
+    put(p, "packets_dropped", dropped);
+    put(p, "packets_sent", (int64) processor.getRemotePeerPacketsSent(i));
+    put(p, "packets_resent", (int64) processor.getRemotePeerPacketsResent(i));
+    // the share of packets lost since the counts were last reset
+    auto found = receivedAtReset.find(processor.getRemotePeerUserName(i));
+    auto since = received - (found != receivedAtReset.end() && found->second <= received ? found->second : 0);
+    put(p, "packets_received_since_reset", since);
+    put(p, "packet_loss_percent", since + dropped > 0 ? tidy(100.0 * (double) dropped / (double) (since + dropped)) : 0.0);
+
+    put(p, "pan", tidy(getPeerPan(i)));
+    // what we send them, and what we asked them to send us
+    int sendFormat = processor.getRemotePeerAudioCodecFormat(i);
+    put(p, "send_quality", sendFormat);
+    put(p, "send_quality_name", processor.getAudioCodeFormatName(sendFormat));
+    int asked = processor.getRequestRemotePeerSendAudioCodecFormat(i);
+    put(p, "receive_quality", asked);
+    put(p, "receive_quality_name", asked >= 0 ? processor.getAudioCodeFormatName(asked) : String("No preference"));
+    // what really arrives from them
+    SonobusAudioProcessor::AudioCodecFormatInfo incoming;
+    if (processor.getRemotePeerReceiveAudioCodecFormat(i, incoming))
+        put(p, "incoming_quality", incoming.name);
+    put(p, "sending_allowed", processor.getRemotePeerSendAllow(i));
+    put(p, "send_channels", processor.getRemotePeerActualSendChannelCount(i));
     return p;
 }
 
@@ -1008,12 +1144,37 @@ var ControlServer::cmdSetPeer(const var & req)
     int i = resolvePeer(req["peer"], error);
     if (i < 0) return errorReply(error);
 
-    float gain;
-    if (readGain(req, gain, 2.0f, error))
-        processor.setRemotePeerLevelGain(i, gain);
-    else if (error.isNotEmpty())
-        return errorReply(error);
+    // check everything first, so that a mistake changes nothing
+    float gain = 1.0f;
+    bool hasGain = readGain(req, gain, 2.0f, error);
+    if (! hasGain && error.isNotEmpty()) return errorReply(error);
 
+    SonobusAudioProcessor::AutoNetBufferMode mode = SonobusAudioProcessor::AutoNetBufferModeAutoFull;
+    if (has(req, "buffer_mode") && ! parseBufferMode(req["buffer_mode"].toString(), mode))
+        return errorReply("buffer_mode must be manual, auto-increase, auto or initial-auto");
+    double ms = 0.0;
+    if (has(req, "buffer_ms")) {
+        ms = (double) req["buffer_ms"];
+        if (ms < 0.0 || ms > 5000.0) return errorReply("buffer_ms must be between 0 and 5000");
+    }
+    double pan = 0.0;
+    if (has(req, "pan")) {
+        pan = (double) req["pan"];
+        if (! (pan >= -1.0 && pan <= 1.0)) return errorReply("pan must be between -1 (left) and 1 (right)");
+    }
+    int sendFormat = -1;
+    if (has(req, "send_quality")) {
+        sendFormat = resolveFormat(req["send_quality"], false, error);
+        if (sendFormat < 0) return errorReply(error);
+    }
+    int askFormat = -1;
+    if (has(req, "receive_quality")) {
+        askFormat = resolveFormat(req["receive_quality"], true, error);
+        if (askFormat < -1) return errorReply(error);
+    }
+
+    if (hasGain)
+        processor.setRemotePeerLevelGain(i, gain);
     if (has(req, "muted")) {
         if ((bool) req["muted"])
             processor.setRemotePeerRecvAllow(i, false);   // the window's MUTE button
@@ -1022,17 +1183,28 @@ var ControlServer::cmdSetPeer(const var & req)
     }
     if (has(req, "solo"))
         processor.setRemotePeerSoloed(i, (bool) req["solo"]);
-
-    if (has(req, "buffer_mode")) {
-        SonobusAudioProcessor::AutoNetBufferMode mode;
-        if (! parseBufferMode(req["buffer_mode"].toString(), mode))
-            return errorReply("buffer_mode must be manual, auto-increase, auto or initial-auto");
+    if (has(req, "buffer_mode"))
         processor.setRemotePeerAutoresizeBufferMode(i, mode);
-    }
-    if (has(req, "buffer_ms")) {
-        double ms = (double) req["buffer_ms"];
-        if (ms < 0.0 || ms > 5000.0) return errorReply("buffer_ms must be between 0 and 5000");
+    if (has(req, "buffer_ms"))
         processor.setRemotePeerBufferTime(i, (float) ms);
+    if ((bool) req["reset_buffer"])
+        processor.setRemotePeerBufferTime(i, 0.0f);       // "Reset Jitter Buffer": to the smallest
+    if ((bool) req["reset_stats"]) {
+        processor.resetRemotePeerPacketStats(i);          // "Reset Dropped"
+        receivedAtReset[processor.getRemotePeerUserName(i)] = (int64) processor.getRemotePeerPacketsReceived(i);
+    }
+    if (has(req, "pan"))
+        setPeerPan(i, (float) pan);
+    if (has(req, "send_quality"))
+        processor.setRemotePeerAudioCodecFormat(i, sendFormat);
+    if (has(req, "receive_quality")
+        && ! processor.setRequestRemotePeerSendAudioCodecFormat(i, askFormat))
+        return errorReply("The quality could not be asked of " + processor.getRemotePeerUserName(i));
+    if (has(req, "sending")) {
+        if ((bool) req["sending"])
+            processor.setRemotePeerSendActive(i, true);   // allow, and start sending
+        else
+            processor.setRemotePeerSendAllow(i, false);   // the window's "Disable Sending"
     }
 
     auto r = okReply();
@@ -1213,23 +1385,11 @@ var ControlServer::cmdRecordStart(const var & req)
     if (! folder.isDirectory() && ! folder.createDirectory())
         return errorReply("Could not create the folder " + folder.getFullPathName());
 
-    // what to record: "mix" (default), "self", "mix-minus-self", "individual"; or a list
+    // what to record: "mix", "self", "mix-minus-self", "individual"; or a list
+    // (default: the choice made with set_recording, normally the mix)
     uint32 options = 0;
-    StringArray what;
-    if (req["what"].isArray()) {
-        for (auto & w : *req["what"].getArray()) what.add(w.toString());
-    } else if (req["what"].toString().isNotEmpty()) {
-        what.addTokens(req["what"].toString(), ", ", "");
-    }
-    for (auto w : what) {
-        w = w.trim().toLowerCase();
-        if (w.isEmpty()) continue;
-        if (w == "mix") options |= SonobusAudioProcessor::RecordMix;
-        else if (w == "self") options |= SonobusAudioProcessor::RecordSelf;
-        else if (w == "mix-minus-self") options |= SonobusAudioProcessor::RecordMixMinusSelf;
-        else if (w == "individual") options |= SonobusAudioProcessor::RecordIndividualUsers;
-        else return errorReply("Unknown recording choice: " + w + " (mix, self, mix-minus-self, individual)");
-    }
+    String whatError;
+    if (! parseRecordWhat(req["what"], options, whatError)) return errorReply(whatError);
 
     auto format = SonobusAudioProcessor::FileFormatDefault;
     String ext = ".flac";
@@ -1318,6 +1478,7 @@ var ControlServer::cmdLoadSetup(const var & req)
 var ControlServer::cmdSaveState()
 {
     if (! hooks.saveState) return errorReply("Saving is not available here");
+    processor.commitAllPeerCaches();
     hooks.saveState();
     return okReply();
 }
@@ -1340,6 +1501,11 @@ var ControlServer::cmdAudio()
         put(r, "output_channels", dev->getActiveOutputChannels().countNumberOfSetBits());
         put(r, "input_latency", dev->getInputLatencyInSamples());
         put(r, "output_latency", dev->getOutputLatencyInSamples());
+        Array<var> sizes, rates;
+        for (auto n : dev->getAvailableBufferSizes()) sizes.add(n);
+        for (auto n : dev->getAvailableSampleRates()) rates.add(tidy(n));
+        put(r, "buffer_sizes", sizes);
+        put(r, "sample_rates", rates);
     } else {
         put(r, "running", false);
     }
@@ -1430,4 +1596,318 @@ var ControlServer::cmdQuit()
         else if (auto * app = JUCEApplicationBase::getInstance()) app->systemRequestedQuit();
     });
     return okReply();
+}
+
+
+//==============================================================================
+// Sending quality, pan, recording choices, options and public groups
+
+var ControlServer::formatInfo(int index) const
+{
+    auto v = makeObject();
+    put(v, "index", index);
+    SonobusAudioProcessor::AudioCodecFormatInfo info;
+    if (! processor.getAudioCodeFormatInfo(index, info)) return v;
+    put(v, "name", info.name);
+    if (info.codec == SonobusAudioProcessor::CodecOpus) {
+        put(v, "codec", "opus");
+        put(v, "kbps", info.bitrate / 1000);
+        // SonoBus's own window marks these "not recommended": more delay
+        put(v, "recommended", info.bitrate >= 96000);
+    } else {
+        put(v, "codec", "pcm");
+        put(v, "bits", info.bitdepth * 8);
+        put(v, "float", info.bitdepth >= 4);
+        put(v, "recommended", true);
+    }
+    return v;
+}
+
+int ControlServer::resolveFormat(const var & which, bool allowNone, String & error) const
+{
+    const int count = processor.getNumberAudioCodecFormats();
+
+    if (which.isInt() || which.isInt64() || which.isDouble()) {
+        int index = (int) which;
+        if (index == -1 && allowNone) return -1;
+        if (index >= 0 && index < count) return index;
+        error = "No quality number " + String(index) + " (0 to " + String(count - 1) + ", see \"formats\")";
+        return -2;
+    }
+
+    auto want = squash(which.toString());
+    if (allowNone && (want.isEmpty() || want == "none" || want == "nopreference" || want == "any"))
+        return -1;
+
+    SonobusAudioProcessor::AudioCodecFormatInfo info;
+    for (int i = 0; i < count; ++i)
+        if (processor.getAudioCodeFormatInfo(i, info) && squash(info.name) == want) return i;
+
+    // short forms: "pcm16", "pcm 24", "24 bit", "opus96", "96", "96 kbps"
+    for (int i = 0; i < count; ++i) {
+        if (! processor.getAudioCodeFormatInfo(i, info)) continue;
+        if (info.codec == SonobusAudioProcessor::CodecOpus) {
+            String kb(info.bitrate / 1000);
+            if (want == kb || want == "opus" + kb || want == kb + "kbps" || want == "opus" + kb + "kbps"
+                || want == kb + "kbpsch" || want == "opus" + kb + "kbpsch")
+                return i;
+        } else {
+            String bits(info.bitdepth * 8);
+            if (want == "pcm" + bits || want == "pcm" + bits + "bit" || want == bits + "bit"
+                || want == "pcm" + bits + "float" || want == bits + "bitfloat")
+                return i;
+        }
+    }
+    error = "Unknown quality: \"" + which.toString() + "\" (see \"formats\")";
+    return -2;
+}
+
+// One pan for a person, from -1 (left) through 0 (as they send it) to 1
+// (right). Someone sending in stereo keeps both sides at 0; moving right
+// brings the left side over, until both are on the right.
+float ControlServer::getPeerPan(int index) const
+{
+    int start = 0, count = 0;
+    if (! processor.getRemotePeerChannelGroupStartAndCount(index, 0, start, count))
+        return 0.0f;
+    if (count == 2) {
+        float l = processor.getRemotePeerChannelPan(index, 0, 0);
+        float r = processor.getRemotePeerChannelPan(index, 0, 1);
+        if (l > -0.999f && r >= 0.999f) return (l + 1.0f) * 0.5f;
+        if (r < 0.999f && l <= -0.999f) return (r - 1.0f) * 0.5f;
+        return (l + r) * 0.5f;
+    }
+    return processor.getRemotePeerChannelPan(index, 0, 0);
+}
+
+void ControlServer::setPeerPan(int index, float pan)
+{
+    pan = jlimit(-1.0f, 1.0f, pan);
+    const int groups = jmax(1, processor.getRemotePeerChannelGroupCount(index));
+    // both the mono and the stereo pan, so it holds when they change between them
+    for (int g = 0; g < groups; ++g)
+        processor.setRemotePeerChannelGroupPans(index, g, pan,
+                                                pan <= 0.0f ? -1.0f : -1.0f + 2.0f * pan,
+                                                pan >= 0.0f ? 1.0f : 1.0f + 2.0f * pan);
+}
+
+void ControlServer::putSendInfo(var & r)
+{
+    int def = processor.getDefaultAudioCodecFormat();
+    put(r, "send_quality", def);
+    put(r, "send_quality_name", processor.getAudioCodeFormatName(def));
+    put(r, "send_channels", sendChannelsName((int) getParam(SonobusAudioProcessor::paramSendChannels)));
+    put(r, "send_channels_count", processor.getActiveSendChannelCount());
+}
+
+void ControlServer::putRecordingInfo(var & r)
+{
+    put(r, "record_format", recordFormatName(processor.getDefaultRecordingFormat()));
+    put(r, "record_bits", processor.getDefaultRecordingBitsPerSample());
+    put(r, "record_what", recordWhatList(processor.getDefaultRecordingOptions()));
+    auto dir = processor.getDefaultRecordingDirectory();
+    put(r, "record_folder", dir.isLocalFile() ? dir.getLocalFile().getFullPathName() : dir.toString(false));
+}
+
+void ControlServer::putOptions(var & r)
+{
+    put(r, "default_peer_level", tidy(getParam(SonobusAudioProcessor::paramDefaultPeerLevel)));
+    put(r, "udp_port", processor.getUseSpecificUdpPort());
+    put(r, "udp_local_port", processor.getUdpLocalPort());
+}
+
+var ControlServer::cmdFormats()
+{
+    Array<var> list;
+    for (int i = 0; i < processor.getNumberAudioCodecFormats(); ++i)
+        list.add(formatInfo(i));
+    auto r = okReply();
+    put(r, "formats", list);
+    put(r, "default", processor.getDefaultAudioCodecFormat());
+    return r;
+}
+
+var ControlServer::cmdSetSend(const var & req)
+{
+    String error;
+    int format = -1;
+    if (has(req, "quality")) {
+        format = resolveFormat(req["quality"], false, error);
+        if (format < 0) return errorReply(error);
+    }
+    int channels = 0;
+    if (has(req, "channels") && ! parseSendChannels(req["channels"], channels))
+        return errorReply("channels must be mono, stereo or match (as many as your inputs)");
+
+    if (has(req, "quality")) {
+        // the quality for people who join from now on, and (unless "all" is
+        // false) for everyone already in the group, like "Change for all"
+        processor.setDefaultAudioCodecFormat(format);
+        if (! has(req, "all") || (bool) req["all"])
+            for (int i = 0; i < processor.getNumberRemotePeers(); ++i)
+                processor.setRemotePeerAudioCodecFormat(i, format);
+    }
+    if (has(req, "channels"))
+        setParam(SonobusAudioProcessor::paramSendChannels, (float) channels);
+    if (has(req, "muted"))
+        setParam(SonobusAudioProcessor::paramMainSendMute, (bool) req["muted"] ? 1.0f : 0.0f);
+
+    auto r = okReply();
+    putSendInfo(r);
+    put(r, "mic_muted", getParam(SonobusAudioProcessor::paramMainSendMute) > 0.5f);
+    return r;
+}
+
+var ControlServer::cmdResetBuffer(const var & req)
+{
+    auto r = okReply();
+    if (has(req, "peer")) {
+        String error;
+        int i = resolvePeer(req["peer"], error);
+        if (i < 0) return errorReply(error);
+        processor.setRemotePeerBufferTime(i, 0.0f);
+        put(r, "reset", 1);
+        put(r, "peer", peerInfo(i));
+        return r;
+    }
+    // everyone on an automatic buffer, as "Reset All Jitter Buffers" does
+    int n = 0;
+    bool initCompleted = false;
+    for (int i = 0; i < processor.getNumberRemotePeers(); ++i) {
+        if (processor.getRemotePeerAutoresizeBufferMode(i, initCompleted) != SonobusAudioProcessor::AutoNetBufferModeOff) {
+            processor.setRemotePeerBufferTime(i, 0.0f);
+            ++n;
+        }
+    }
+    put(r, "reset", n);
+    return r;
+}
+
+var ControlServer::cmdSetRecording(const var & req)
+{
+    String error;
+    auto format = processor.getDefaultRecordingFormat();
+    if (has(req, "format")) {
+        auto f = req["format"].toString().trim().toLowerCase();
+        if (f == "flac") format = SonobusAudioProcessor::FileFormatFLAC;
+        else if (f == "wav") format = SonobusAudioProcessor::FileFormatWAV;
+        else if (f == "ogg") format = SonobusAudioProcessor::FileFormatOGG;
+        else return errorReply("format must be flac, wav or ogg");
+    }
+    int bits = processor.getDefaultRecordingBitsPerSample();
+    if (has(req, "bits")) {
+        bits = (int) req["bits"];
+        if (bits != 16 && bits != 24) return errorReply("bits must be 16 or 24");
+    }
+    uint32 options = processor.getDefaultRecordingOptions();
+    if (has(req, "what")) {
+        if (! parseRecordWhat(req["what"], options, error)) return errorReply(error);
+        if (options == 0) return errorReply("Say at least one thing to record (\"what\")");
+    }
+    File folder;
+    if (has(req, "folder")) {
+        auto f = req["folder"].toString().trim();
+        if (f.isEmpty()) return errorReply("Say which folder (\"folder\")");
+        folder = File::getCurrentWorkingDirectory().getChildFile(f);
+        if (! folder.isDirectory() && ! folder.createDirectory())
+            return errorReply("Could not create the folder " + folder.getFullPathName());
+    }
+
+    processor.setDefaultRecordingFormat(format);
+    processor.setDefaultRecordingBitsPerSample(bits);
+    processor.setDefaultRecordingOptions(options);
+    if (folder != File()) processor.setDefaultRecordingDirectory(URL(folder));
+
+    auto r = okReply();
+    putRecordingInfo(r);
+    return r;
+}
+
+var ControlServer::cmdSetOptions(const var & req)
+{
+    double level = 0.0;
+    if (has(req, "default_peer_level")) {
+        level = (double) req["default_peer_level"];
+        if (! (level >= 0.0 && level <= 1.0)) return errorReply("default_peer_level must be between 0 and 1");
+    }
+    int port = 0;
+    if (has(req, "udp_port")) {
+        port = (int) req["udp_port"];
+        if (port != 0 && (port < 1024 || port > 65535))
+            return errorReply("udp_port must be 0 (any) or between 1024 and 65535");
+    }
+
+    if (has(req, "default_peer_level"))
+        setParam(SonobusAudioProcessor::paramDefaultPeerLevel, (float) level);
+    if (has(req, "udp_port"))
+        processor.setUseSpecificUdpPort(port);
+
+    auto r = okReply();
+    putOptions(r);
+    return r;
+}
+
+var ControlServer::publicGroupList()
+{
+    Array<AooPublicGroupInfo> infos;
+    processor.getPublicGroupInfos(infos);
+    Array<var> list;
+    for (auto & g : infos) {
+        auto v = makeObject();
+        put(v, "group", g.groupName);
+        put(v, "count", g.activeCount);
+        list.add(v);
+    }
+    return list;
+}
+
+var ControlServer::cmdPublicGroups(const var & req)
+{
+    bool watch = has(req, "watch") ? (bool) req["watch"] : true;
+    auto r = okReply();
+
+    if (! watch) {
+        processor.setWatchPublicGroups(false);
+        put(r, "watching", false);
+        return r;
+    }
+
+    if (processor.isConnectedToServer()) {
+        // (asking again would empty the list until the server sends it anew)
+        if (! processor.getWatchPublicGroups())
+            processor.setWatchPublicGroups(true);
+        put(r, "connected", true);
+    } else {
+        // connect to the server to see its public groups, without joining one
+        String error;
+        auto server = req["server"].toString().trim();
+        AooServerConnectionInfo info;
+        info.serverHost = DEFAULT_SERVER_HOST;
+        info.serverPort = DEFAULT_SERVER_PORT;
+        if (server.isNotEmpty()) {
+            if (server.containsChar(':') && server.indexOfChar(':') == server.lastIndexOfChar(':')) {
+                info.serverHost = server.upToFirstOccurrenceOf(":", false, false);
+                if (server.fromFirstOccurrenceOf(":", false, false).getIntValue() > 0)
+                    info.serverPort = server.fromFirstOccurrenceOf(":", false, false).getIntValue();
+            } else {
+                info.serverHost = server;
+            }
+        }
+        info.userName = req["username"].toString().trim();
+        if (info.userName.isEmpty()) info.userName = SystemStats::getFullUserName().trim();
+        if (info.userName.isEmpty()) info.userName = SystemStats::getComputerName().trim();
+        if (info.userName.isEmpty()) return errorReply("A name for yourself is needed (\"username\")");
+
+        pendingConnection = info;
+        pendingJoin = false;
+        pendingWatchPublic = true;
+        renameAttempts = 0;
+        beginConnect();
+        put(r, "connected", false);
+        put(r, "pending", true);
+        put(r, "note", "Watch for the event \"connected\", then \"public_group\" events; ask again for the list");
+    }
+    put(r, "watching", true);
+    put(r, "groups", publicGroupList());
+    return r;
 }

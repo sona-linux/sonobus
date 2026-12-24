@@ -4,3 +4,6 @@ build32
 buildXcode
 release/1.*
 mobile/Builds
+
+# the tests' Python bytecode
+__pycache__/
