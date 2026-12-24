@@ -309,6 +309,19 @@ class SonoBus:
             if msg is not None:
                 self.events.append(msg)
 
+    def open_audio(self, tries=10):
+        """Open PipeWire's ALSA device. A PipeWire that has only just started
+        may not take it yet (it happened on a loaded computer): try again."""
+        r = {}
+        for _ in range(tries):
+            r = self.call("set_audio", type="ALSA", input="PipeWire Sound Server",
+                          output="PipeWire Sound Server")
+            if r.get("ok") and r.get("running"):
+                return r
+            time.sleep(1)
+        print(f"      {self.name}: the sound device did not open: {r}", flush=True)
+        return r
+
     def peer(self, who):
         r = self.call("peers")
         for p in r.get("peers", []):
