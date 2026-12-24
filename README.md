@@ -29,23 +29,28 @@ intercepted, please keep that in mind. All audio is sent directly between users 
 
 # This fork: a control socket
 
-This fork (github.com/chasecichorz/sonobus) adds a local remote control to
+This fork (github.com/sona-linux/sonobus) adds a local remote control to
 SonoBus, so another program can run and drive it, for example a window
 made for screen readers (Sona's SonoBus window), or a script:
 
     sonobus --headless --control-socket default
 
 SonoBus then listens on `$XDG_RUNTIME_DIR/sonobus-control.sock`, which only
-your own user can open, and speaks line-delimited JSON: connect to a group,
-list the people in it with their volume, mute, solo and latency, change
-those, chat, set your microphone and monitoring, buffers, recording, setups
-and the audio device, and get events when people join and leave or write.
-It works with the normal window open too. The full description is in
-[doc/control-socket.md](doc/control-socket.md).
+your own user can open, and speaks line-delimited JSON: connect to a group
+(or look at a server's public groups), list the people in it with their
+volume, pan, mute, solo, latency, packet loss and the quality coming from
+them, change those, ask them for a quality or stop sending to one of them,
+choose your send quality (Opus at its bitrates, PCM 16, 24 or 32 bit) and
+mono or stereo, chat, set your microphone and hearing yourself, jitter
+buffers (and reset them), the metronome, recording and its format, setups,
+options and the audio device, and get events when people join and leave or
+write. It works with the normal window open too. The full description is in
+[doc/control-socket.md](doc/control-socket.md); `tests/control-socket-test.sh`
+tests it with three SonoBus instances that send each other a tone.
 
 It also builds `sonobus-aooserver`, the connection server on its own, for
 groups that meet on a local network. Build everything with Nix:
-`nix build github:chasecichorz/sonobus`.
+`nix build github:sona-linux/sonobus`.
 
 # Installing
 

@@ -5,7 +5,7 @@ through a local Unix domain socket. This is what lets a screen-reader
 friendly front end (such as Sona's SonoBus window) run SonoBus without its
 graphical window, and it works for scripts too.
 
-It is an addition in this fork (github.com/chasecichorz/sonobus, branch
+It is an addition in this fork (github.com/sona-linux/sonobus, branch
 `main`, first written as branch `control-socket`); upstream SonoBus 1.7.2
 has `--headless` but no way to control it once it runs.
 
@@ -84,9 +84,38 @@ names are better for anything kept.
   `connected_seconds`, `peer_count`, `mic_gain`, `mic_gain_db`,
   `mic_muted`, `input_muted`, `monitor_level`, `monitor_on`,
   `output_level`, `output_muted`, `default_buffer_ms`,
-  `default_buffer_mode`, `metronome_on`, `metronome_tempo`, `recording`
+  `default_buffer_mode`, `metronome_on`, `metronome_tempo`,
+  `metronome_level`, `metronome_sent`, `send_quality` (its number in
+  `formats`), `send_quality_name`, `send_channels` ("mono", "stereo" or
+  "match"), `send_channels_count` (what is sent now), `record_format`,
+  `record_bits`, `record_what`, `record_folder`, `default_peer_level`,
+  `udp_port` (0: any), `udp_local_port` (the one in use), `recording`
   (and `record_seconds`), `sample_rate`, `block_size`, `audio_type`,
   `audio_device`, `version`, `control_socket`.
+
+`formats`
+: The send qualities SonoBus offers, as `formats`: each with `index`,
+  `name` (as SonoBus's window says it: "96 kbps/ch", "PCM 16 bit", "PCM 24
+  bit", "PCM 32 bit float"), `codec` ("opus" or "pcm"), `kbps` (Opus: the
+  kilobits a second for each channel) or `bits` (PCM), and `recommended`
+  (false for Opus below 96 kbps/ch, which SonoBus's window marks "not
+  recommended": more delay). `default` is the quality in use for people
+  who join. Opus uses less of the network and adds a little delay; PCM 16
+  bit and above has the least delay and needs the most network.
+
+  Wherever a quality is given (`quality`, `send_quality`,
+  `receive_quality`), it can be its `index`, its `name`, or a short form:
+  "pcm16", "pcm 24", "24 bit", "opus96", "96", "96 kbps". Upper and lower
+  case, spaces and dashes do not matter.
+
+`set_send`
+: What you send. `quality`: the send quality for people who join from now
+  on and, unless `"all": false`, for everyone already in the group (like
+  "Change for all" in the window). `channels`: "mono", "stereo" or
+  "match" (as many as your inputs). `muted`: as `muted` in `set_mic` (the
+  others stop hearing you). Replies with `send_quality`,
+  `send_quality_name`, `send_channels`, `send_channels_count` and
+  `mic_muted`.
 
 `connect`
 : `server` ("host", "host:port" or "[ipv6]:port"; default
@@ -111,15 +140,40 @@ names are better for anything kept.
   `soloed`, `safety_muted`, `blocked_us`, `recording`, `channels`,
   `buffer_ms`, `buffer_mode`, `latency_ms` (the total round trip SonoBus
   shows), `ping_ms`, `jitter_ms`, `latency_estimated`, `level_db` (what is
-  being received from them now, RMS), `packets_received`, `packets_dropped`.
+  being received from them now, RMS), `packets_received`, `packets_dropped`,
+  `packets_sent`, `packets_resent`, `packets_received_since_reset`,
+  `packet_loss_percent` (dropped against received, since the counts were
+  last reset), `pan` (-1 left to 1 right, 0 as they send it),
+  `send_quality` and `send_quality_name` (what you send them),
+  `receive_quality` and `receive_quality_name` (what you asked them to
+  send you; -1 and "No preference" when you did not ask),
+  `incoming_quality` (the name of what really arrives from them),
+  `sending_allowed` (false when you stopped sending to them) and
+  `send_channels` (how many channels you send them).
 
 `set_peer`
 : `peer`, and any of: `gain` (0 to 2, 1 is unchanged) or `gain_db`
   (up to +6.02); `muted` (true: you stop hearing them, like the MUTE
   button; false: allowed and asked for audio again); `solo`;
   `buffer_mode` ("manual", "auto-increase", "auto", "initial-auto");
-  `buffer_ms` (0 to 5000). Replies with the person's new line, as in
-  `peers`.
+  `buffer_ms` (0 to 5000); `reset_buffer` (true: the jitter buffer goes
+  to the smallest, like "Reset Jitter Buffer"; an automatic one grows
+  again as needed); `pan` (-1 left to 1 right); `send_quality` (what you
+  send them); `receive_quality` (ask them to send you this quality, or -1
+  or "none" for no preference; their SonoBus changes what it sends you);
+  `sending` (false: they no longer get your sound, like "Disable
+  Sending"; true: they get it again); `reset_stats` (true: the packet
+  counts start again, like "Reset Dropped"). Everything is checked
+  before anything is changed, so a mistake changes nothing. Replies with
+  the person's new line, as in `peers`.
+
+  A person's pan holds while they send in mono or in stereo. When they
+  change between the two, SonoBus takes their pan from how they send
+  (their own layout), as its window does.
+
+  The volume, pan, buffer and send quality of each person are kept by
+  name, as SonoBus's window keeps them, also for people still connected
+  when SonoBus quits or `save_state` is asked for.
 
   Note: SonoBus applies a person's level twice on the way to your
   speakers, so what you hear changes twice as many dB as the setting:
@@ -147,6 +201,13 @@ names are better for anything kept.
 
 `set_metronome`
 : `on`, `tempo` (10 to 400), `level` (0 to 1), `send` (the others hear it).
+  Replies with `metronome_on`, `metronome_tempo`, `metronome_level`,
+  `metronome_sent`.
+
+`reset_buffer`
+: With `peer`: that person's jitter buffer goes to the smallest. Without:
+  everyone's whose buffer is automatic, like "Reset All Jitter Buffers".
+  Replies with `reset` (how many).
 
 `chat`
 : `text`, and `to` (a name, for a private message; empty for everyone).
@@ -167,6 +228,13 @@ names are better for anything kept.
 `record_stop`
 : Replies with `seconds`.
 
+`set_recording`
+: SonoBus's own recording choices, used by `record_start` when it is not
+  told otherwise, and kept: `format` ("flac", "wav" or "ogg"), `bits` (16
+  or 24, for FLAC and WAV), `what` (a list, as in `record_start`),
+  `folder`. Replies with `record_format`, `record_bits`, `record_what`
+  and `record_folder`.
+
 `save_setup` / `load_setup`
 : `file`: the same setup file as "Save Setup" and "Load Setup" in the
   window (all settings and the audio device choice).
@@ -177,7 +245,8 @@ names are better for anything kept.
 
 `audio`
 : `type` (the audio system, "ALSA" or "JACK"), `input`, `output`,
-  `running`, `sample_rate`, `buffer_size`, `input_channels`,
+  `running`, `sample_rate`, `buffer_size`, `buffer_sizes` and
+  `sample_rates` (what the device offers), `input_channels`,
   `output_channels`, `input_latency`, `output_latency` (samples), and
   `types`: each audio system with its `inputs` and `outputs`.
 
@@ -193,6 +262,24 @@ names are better for anything kept.
 : `interval_ms` (100 to 60000; 0 stops): from now on this client gets a
   `levels` event that often.
 
+`set_options`
+: `default_peer_level` (0 to 1: the volume new people start at, "Default
+  User Level"); `udp_port` (0 for any, or 1024 to 65535: the UDP port
+  SonoBus uses, for a router that forwards one port to it; taken at once,
+  so you may drop out of the group, as in the window). Replies with
+  `default_peer_level`, `udp_port`, `udp_local_port`.
+
+`public_groups`
+: The public groups on a server, which anyone may join. When connected to
+  a server, it watches that server's public groups; when not, it connects
+  to `server` (default aoo.sonobus.net) as `username`, without joining a
+  group, and watches there (the event `connected` says when). Replies
+  with `groups`: each with `group` and `count` (how many people are in
+  it). From then on the event `public_group` (`group`, `count`,
+  `removed`) comes when one changes; ask again for the whole list. To
+  join one, `connect` with `"public": true`. `"watch": false` stops
+  watching.
+
 `quit`
 : Answers, then quits a moment later, also with the normal window open
   (without asking; settings are saved as when the window is closed).
@@ -206,7 +293,8 @@ names are better for anything kept.
 `peer_left`; `peer_changed` (`what`); `peer_blocked` (`user`,
 `blocked_us`); `chat` (as in `chat_history`); `error` (`message`);
 `recording_started` (`file`); `recording_stopped` (`seconds`); `levels`
-(only after `watch_levels`).
+(only after `watch_levels`); `public_group` (`group`, `count`, `removed`;
+only after `public_groups`).
 
 ## An example session
 
@@ -251,10 +339,21 @@ listens on all addresses, TCP and UDP.
 
 ## Testing
 
-The control socket was tested with two headless SonoBus instances and a
-local sonobus-aooserver, in a private network namespace (loopback only) and
-a private PipeWire with no sound cards: joining, chat both ways, a tone
-played into one microphone and measured at the other's output (heard at
--11.9 dBFS, silent when muted, 6 dB down with the microphone at -6 dB),
-recording, setups, leaving, and quitting by command and by SIGTERM. The
-test scripts are not part of this repository.
+`tests/control-socket-test.sh` (the top of it says how to run it) starts
+three headless SonoBus instances, each with a PipeWire of its own that has
+a made-up microphone and made-up speakers, and a sonobus-aooserver, all in
+a private world (`tests/private.sh`: no network but loopback, no sound
+cards, a clean environment). One plays a 440 Hz tone; what the others'
+speakers play is recorded and measured. It checks that the send quality,
+for everyone and for one person, and the quality a person asks for,
+really arrive on the other side; mono and stereo; that muting your
+sending, your microphone level, a person's volume (heard twice as many
+dB), pan and mute, not sending to one person, and muting everyone change
+what is heard, and only for whom they should; hearing yourself and its
+level; that a fixed jitter buffer holds while sound flows, and reset
+buffer; the metronome, recording with the chosen format and bits, packet
+counts, public groups, the options; and that the choices are kept after
+quitting and starting again.
+
+The first version was tested the same way by hand: joining, chat both
+ways, recording, setups, leaving, and quitting by command and by SIGTERM.

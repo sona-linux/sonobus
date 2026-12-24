@@ -335,6 +335,11 @@ public:
     bool removeRemotePeer(int index, bool sendblock=false);
 
     bool removeAllRemotePeers();
+
+    // Remember the settings of everyone still connected (level, pan, jitter
+    // buffer, send quality), as is done when they leave, so that saving the
+    // state now keeps them. Used by the control socket before saving.
+    void commitAllPeerCaches();
     
     int getNumberRemotePeers() const;
 
@@ -345,6 +350,10 @@ public:
     float getRemotePeerChannelGain(int index, int changroup) const;
 
     void setRemotePeerChannelPan(int index, int changroup, int chan, float pan);
+    // the pan of a whole channel group, for when it is mono (monoPan) and when
+    // it is stereo (stereoLeft, stereoRight), so it holds when the person
+    // changes between mono and stereo (used by the control socket)
+    void setRemotePeerChannelGroupPans(int index, int changroup, float monoPan, float stereoLeft, float stereoRight);
     float getRemotePeerChannelPan(int index, int changroup, int chan) const;
 
     void setRemotePeerChannelMuted(int index, int changroup, bool muted);

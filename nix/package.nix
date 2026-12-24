@@ -98,7 +98,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   meta = {
     description = "High-quality network audio streaming, with a local control socket";
-    homepage = "https://github.com/chasecichorz/sonobus";
+    homepage = "https://github.com/sona-linux/sonobus";
     license = lib.licenses.gpl3Plus;
     platforms = lib.platforms.linux;
     mainProgram = "sonobus";

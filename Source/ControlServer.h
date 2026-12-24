@@ -79,6 +79,8 @@ public:
     void aooClientPeerChangedState(SonobusAudioProcessor *comp, const juce::String & mesg) override;
     void sbChatEventReceived(SonobusAudioProcessor *comp, const SBChatEvent & chatevent) override;
     void peerBlockedInfoChanged(SonobusAudioProcessor *comp, const juce::String & username, bool blocked) override;
+    void aooClientPublicGroupModified(SonobusAudioProcessor *comp, const juce::String & group, int count, const juce::String & errmesg) override;
+    void aooClientPublicGroupDeleted(SonobusAudioProcessor *comp, const juce::String & group, const juce::String & errmesg) override;
 
 private:
     struct Client {
@@ -133,8 +135,24 @@ private:
     juce::var cmdSetAudio(const juce::var & req);
     juce::var cmdWatchLevels(int clientId, const juce::var & req);
     juce::var cmdQuit();
+    juce::var cmdFormats();
+    juce::var cmdSetSend(const juce::var & req);
+    juce::var cmdResetBuffer(const juce::var & req);
+    juce::var cmdSetRecording(const juce::var & req);
+    juce::var cmdSetOptions(const juce::var & req);
+    juce::var cmdPublicGroups(const juce::var & req);
 
     juce::var peerInfo(int index);
+    juce::var formatInfo(int formatIndex) const;
+    // a send quality given as its number in "formats" or by name; -1 is "no
+    // preference" (only when allowNone), below -1 an error
+    int resolveFormat(const juce::var & which, bool allowNone, juce::String & error) const;
+    float getPeerPan(int index) const;
+    void setPeerPan(int index, float pan);
+    void putSendInfo(juce::var & reply);
+    void putRecordingInfo(juce::var & reply);
+    void putOptions(juce::var & reply);
+    juce::var publicGroupList();
     juce::var levelsSnapshot();
     int resolvePeer(const juce::var & which, juce::String & error) const;
     void setParam(const juce::String & paramId, float plainValue);
@@ -160,8 +178,12 @@ private:
     // headless connection state (message thread only)
     AooServerConnectionInfo pendingConnection;
     bool pendingJoin = false;
+    bool pendingWatchPublic = false;   // connected only to see the public groups
     int renameAttempts = 0;
     float monitorLevelBeforeOff = 1.0f;
+    // packets received from each person when their counts were last reset
+    // (SonoBus itself only resets the dropped ones), by name
+    std::map<juce::String, juce::int64> receivedAtReset;
 
     JUCE_DECLARE_WEAK_REFERENCEABLE(ControlServer)
     JUCE_DECLARE_NON_COPYABLE(ControlServer)

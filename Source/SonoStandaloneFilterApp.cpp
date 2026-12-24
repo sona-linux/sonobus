@@ -795,7 +795,10 @@ public:
         controlServer = nullptr; // before the processor goes away
 
         if (useControlSocket && pluginHolder != nullptr) {
-            // headless and remote-controlled: keep what was changed, as the window does
+            // headless and remote-controlled: keep what was changed, as the window does,
+            // also each person's settings for those still connected
+            if (auto * sonoproc = dynamic_cast<SonobusAudioProcessor*>(pluginHolder->processor.get()))
+                sonoproc->commitAllPeerCaches();
             pluginHolder->savePluginState();
             pluginHolder->saveAudioDeviceState();
         }
