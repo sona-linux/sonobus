@@ -39,8 +39,7 @@ SILENT = -60.0   # dBFS: below this the tone is not there
 
 
 def setup_audio(sb):
-    r = sb.call("set_audio", type="ALSA", input="PipeWire Sound Server",
-                output="PipeWire Sound Server")
+    r = sb.open_audio()
     return r.get("ok") and r.get("running")
 
 
